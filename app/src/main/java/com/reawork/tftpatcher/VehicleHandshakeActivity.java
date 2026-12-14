@@ -213,6 +213,7 @@ public final class VehicleHandshakeActivity extends Activity implements VehicleB
     private Button pBreathColorButton;
     private Button runningLightButton;
     private Button displayCapButton;
+    private Button skinKeyButton;
     private AppDialog displayCapDialog;
     private Boolean lastDisplayCap;
     private long displayCapEpoch;
@@ -460,6 +461,10 @@ public final class VehicleHandshakeActivity extends Activity implements VehicleB
         displayCapButton.setEnabled(false);
         displayCapButton.setOnClickListener(v -> showDisplayCap());
         lightingSection.addView(displayCapButton);
+        skinKeyButton = createOperationButton("读取皮肤密钥(FCT)\n点击读取");
+        skinKeyButton.setEnabled(false);
+        skinKeyButton.setOnClickListener(v -> showSkinKey());
+        lightingSection.addView(skinKeyButton);
         TextView hint = AppUi.text(this, "连接并认证后可调整灯光", 12, AppUi.MUTED);
         hint.setPadding(dp(2), dp(14), 0, 0);
         lightingSection.addView(hint);
@@ -3108,6 +3113,10 @@ public final class VehicleHandshakeActivity extends Activity implements VehicleB
         runningLightButton.setEnabled(pBreathReady);
         powerDiagnosticButton.setEnabled(pBreathReady);
         displayCapButton.setEnabled(pBreathReady);
+        if (skinKeyButton != null) {
+            skinKeyButton.setEnabled(connected && client.isAuthenticated()
+                    && !otaInProgress && !lightCommandInProgress);
+        }
         pBreathFirmwareButton.setEnabled(
                 pBreathReady && hasPBreathFirmwareAsset()
         );
@@ -3206,6 +3215,49 @@ public final class VehicleHandshakeActivity extends Activity implements VehicleB
             lightCommandInProgress = false;
         }
         updateMz3SpeedSectionUi(authenticated);
+    }
+
+    private void showSkinKey() {
+        if (!client.isAuthenticated() || otaInProgress || lightCommandInProgress || client.isOtaInProgress()) {
+            status("请先完成车辆认证并等待当前操作结束。");
+            return;
+        }
+        status("正在通过 FCT 读取皮肤密钥…");
+        reportView.append("\n\n[皮肤密钥] 开始 FCT 读取（会尝试多组 src/dst，约需十几秒）");
+        client.readFctSecretKey().whenComplete((reply, failure) -> runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed()) {
+                return;
+            }
+            if (failure != null) {
+                String msg = failure.getMessage() == null ? failure.toString() : failure.getMessage();
+                status("读取失败：" + msg);
+                reportView.append("\n[皮肤密钥] 失败：" + msg);
+                return;
+            }
+            final String hex = VehicleBleClient.toHexString(reply);
+            final String keyHex;
+            if (reply != null && reply.length >= 7 + 40) {
+                keyHex = VehicleBleClient.toHexString(
+                        java.util.Arrays.copyOfRange(reply, 7 + 24, 7 + 40));
+            } else {
+                keyHex = "(应答过短，请把下方完整应答发回分析)";
+            }
+            reportView.append("\n[皮肤密钥] 完整应答: " + hex
+                    + "\n[皮肤密钥] 16字节 machine key: " + keyHex);
+            status("皮肤密钥已读取，见下方日志。");
+            new android.app.AlertDialog.Builder(this)
+                    .setTitle("皮肤 machine 密钥")
+                    .setMessage("16 字节密钥:\n" + keyHex + "\n\n完整应答:\n" + hex)
+                    .setPositiveButton("复制密钥", (d, w) -> {
+                        android.content.ClipboardManager cm =
+                                (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                        if (cm != null) {
+                            cm.setPrimaryClip(android.content.ClipData.newPlainText("skin_key", keyHex));
+                        }
+                    })
+                    .setNegativeButton("关闭", null)
+                    .show();
+        }));
     }
 
     private void status(String message) {

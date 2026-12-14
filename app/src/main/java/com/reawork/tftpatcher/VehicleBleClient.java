@@ -57,6 +57,10 @@ final class VehicleBleClient {
     private static final int TFT_WIFI_SSID_REG = 0xE3;
     private static final int TFT_WIFI_PASS_REG = 0xEB;
     private static final int TFT_WIFI_IP_REG = 0xEF;
+    // FCT (factory-test) channel for reading the skin "machine cipher secret key".
+    private static final int FCT_BT_ID = 0x3D;
+    private static final int REG_FCT_FACTORY_MODE = 0xEF;
+    private static final int REG_FCT_SECRET_KEY = 0x64;
     private static final int DIS_HANDLE_RGB1_INDEX = 142;
     private static final int DIS_HANDLE_RGB2_INDEX = 157;
     private static final int DIS_IAP_LENGTH = 128;
@@ -631,6 +635,92 @@ final class VehicleBleClient {
 
     CompletableFuture<Mz3SpeedToggleState> setMz3SpeedUnlock(boolean unlock) {
         return exchangeMz3SpeedUnlock(unlock);
+    }
+
+    // Read the 40-byte FCT secret-key blob (miscdata, reg 0x64) after enabling factory mode (reg 0xEF=01).
+    // The 16-byte skin machine cipher secret key is bytes [24..40) of the returned data payload (payload starts at frame[7]).
+    // Tries multiple source/board ids because BLE-side routing of FCT frames is device-dependent; logs every attempt.
+    CompletableFuture<byte[]> readFctSecretKey() {
+        CompletableFuture<byte[]> result = new CompletableFuture<>();
+        if (!authenticated || otaInProgress || pending != null) {
+            result.completeExceptionally(
+                    new IllegalStateException("请先完成 Encryption2 认证，且无其他 BLE 操作进行中"));
+            return result;
+        }
+        otaInProgress = true;
+        Thread thread = new Thread(() -> {
+            int[] srcIds = {FCT_BT_ID, PROTOCOL2_BT_ID};
+            int[] boards = {TFT_BOARD_ID, 0x21, 0x22, DIS_BOARD_ID, 0x3B};
+            Throwable last = null;
+            try {
+                for (int src : srcIds) {
+                    for (int board : boards) {
+                        Pending rd = null;
+                        try {
+                            listener.onLog(String.format(Locale.US,
+                                    "[FCT] src=0x%02X dst=0x%02X 开工厂模式(0xEF=01)", src, board));
+                            try {
+                                Pending fm = newPending(
+                                        f -> f.length >= 7 && (f[6] & 0xFF) == REG_FCT_FACTORY_MODE,
+                                        1200, false, false);
+                                sendEncryptedRequest(
+                                        buildPlainFrame(src, board, CMD_WRITE, REG_FCT_FACTORY_MODE,
+                                                new byte[]{0x01}),
+                                        fm);
+                                try {
+                                    byte[] ack = fm.future.get();
+                                    listener.onLog("[FCT]   工厂模式应答 " + toHexString(ack));
+                                } catch (Throwable t1) {
+                                    completeExceptionally(fm, t1);
+                                }
+                            } catch (Throwable ignore) {
+                                // no factory-mode ack; the write may still have taken effect
+                            }
+                            Thread.sleep(150L);
+                            rd = newPending(
+                                    f -> f.length >= 7 && (f[6] & 0xFF) == REG_FCT_SECRET_KEY,
+                                    2500, false, false);
+                            sendEncryptedRequest(
+                                    buildPlainFrame(src, board, CMD_READ, REG_FCT_SECRET_KEY,
+                                            new byte[]{0x28}),
+                                    rd);
+                            byte[] reply = rd.future.get();
+                            listener.onLog("[FCT]   读密钥应答 " + toHexString(reply));
+                            result.complete(reply);
+                            return;
+                        } catch (Throwable e) {
+                            last = e;
+                            if (rd != null) {
+                                try {
+                                    completeExceptionally(rd, e);
+                                } catch (Throwable ignore) {
+                                }
+                            }
+                        }
+                    }
+                }
+                throw last != null ? last
+                        : new IllegalStateException("所有 src/dst 组合均无 0x64 应答");
+            } catch (Throwable error) {
+                result.completeExceptionally(error);
+            } finally {
+                otaInProgress = false;
+            }
+        }, "fct-read-key");
+        thread.setDaemon(true);
+        thread.start();
+        return result;
+    }
+
+    static String toHexString(byte[] data) {
+        if (data == null) {
+            return "null";
+        }
+        StringBuilder sb = new StringBuilder(data.length * 2);
+        for (byte b : data) {
+            sb.append(String.format(Locale.US, "%02X", b & 0xFF));
+        }
+        return sb.toString();
     }
 
     private CompletableFuture<Mz3SpeedToggleState> exchangeMz3SpeedUnlock(Boolean targetUnlock) {
@@ -1285,6 +1375,30 @@ final class VehicleBleClient {
             byte[] data
     ) {
         return buildBoardPlainFrame(boardId, command, index, data);
+    }
+
+    private static byte[] buildPlainFrame(
+            int srcId,
+            int boardId,
+            int command,
+            int index,
+            byte[] data
+    ) {
+        if (data.length > 255) {
+            throw new IllegalArgumentException("单包数据超过 255 字节");
+        }
+        return concat(
+                new byte[]{
+                        0x5A,
+                        (byte) 0xA5,
+                        (byte) data.length,
+                        (byte) srcId,
+                        (byte) boardId,
+                        (byte) command,
+                        (byte) index
+                },
+                data
+        );
     }
 
     private static byte[] buildBoardPlainFrame(
