@@ -3,6 +3,10 @@ name: Android CI
 on:
   push:
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -30,3 +34,14 @@ jobs:
           name: app-debug-apk
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
+
+      - name: Publish Release with APK
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: fct-key
+          name: Ninebot Debug (FCT 读皮肤密钥)
+          body: >
+            Debug build with an added "读取皮肤密钥(FCT)" button that reads the
+            16-byte skin machine cipher secret key from the dashboard over BLE.
+          files: app/build/outputs/apk/debug/app-debug.apk
+          fail_on_unmatched_files: true
